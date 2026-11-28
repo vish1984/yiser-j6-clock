@@ -21,28 +21,23 @@ import android.widget.TextView
 import kotlin.math.abs
 
 /**
- * J6 Clock — reads a JieLi Yiser-J6 BLE remote (paired as a normal HID device)
- * and turns arrow presses into a time. No firmware interaction: once paired, the
- * OS delivers the remote's input to this app while it is in the foreground.
+ * J6 Clock — reads a JieLi Yiser-J6 BLE remote (paired as a normal HID device).
  *
- * DIAGNOSTIC mode captures EVERY input channel and logs it verbatim, because a
- * "hid_mouse" remote may send its arrows as key codes, mouse movement, scroll,
- * or mouse-button clicks. It can also grab raw mouse input via pointer capture
- * (the reliable way to read an air-mouse). Bind UP/DOWN/LEFT/RIGHT/CENTER to
- * whatever each button actually emits.
+ * DIAGNOSTIC mode exists to answer one question definitively: what does each
+ * physical button emit? It captures EVERY input channel — keys, mouse movement,
+ * scroll, mouse buttons, and raw pointer-capture motion — and shows a running
+ * event counter so you can tell whether anything is arriving at all. If the
+ * arrows are mouse movement (very likely on a "hid_mouse"), they only reach an
+ * app through pointer capture, which this build turns on with one tap and a big
+ * visible capture box.
  *
  * CLOCK mode: hour = 2 arrows, minute = 2 arrows (nearest 5), CENTER = reset.
- *   UP UP=12 UP RIGHT=1 RIGHT UP=2 RIGHT RIGHT=3 RIGHT DOWN=4 DOWN RIGHT=5
- *   DOWN DOWN=6 DOWN LEFT=7 LEFT DOWN=8 LEFT LEFT=9 LEFT UP=10 UP LEFT=11
- *   minute = (value % 12) * 5
  */
 class MainActivity : Activity() {
 
     private val slots = listOf("UP", "DOWN", "LEFT", "RIGHT", "CENTER")
     private val arrows = setOf("UP", "DOWN", "LEFT", "RIGHT")
 
-    // Token space: real key codes are >= 0. Synthetic tokens are negative:
-    //   -10xx mouse/captured MOVE direction   -20xx SCROLL direction   -30xx mouse BUTTON
     private val moveTok = mapOf("UP" to -1001, "DOWN" to -1002, "LEFT" to -1003, "RIGHT" to -1004)
     private val scrollTok = mapOf("UP" to -2001, "DOWN" to -2002, "LEFT" to -2003, "RIGHT" to -2004)
 
@@ -51,16 +46,16 @@ class MainActivity : Activity() {
     private var awaitingSlot: String? = null
     private var mode = "DIAG"
     private var capturing = false
+    private var rawCount = 0
 
-    // Clock state
     private val presses = ArrayList<String>()
     private var hourVal: Int? = null
     private var minuteVal: Int? = null
 
-    // Views
     private lateinit var modeBtn: Button
     private lateinit var captureBtn: Button
-    private lateinit var statusText: TextView
+    private lateinit var counterText: TextView
+    private lateinit var captureBox: CaptureView
     private lateinit var diagPanel: LinearLayout
     private lateinit var clockPanel: LinearLayout
     private lateinit var lastEventText: TextView
@@ -68,11 +63,9 @@ class MainActivity : Activity() {
     private lateinit var logText: TextView
     private lateinit var timeText: TextView
     private lateinit var progressText: TextView
-    private lateinit var captureView: CaptureView
     private val assignButtons = HashMap<String, Button>()
     private val logLines = ArrayList<String>()
 
-    // debounce for directional motion
     private var lastDirTok = 0
     private var lastDirAt = 0L
     private var lastX = 0f
@@ -85,16 +78,14 @@ class MainActivity : Activity() {
         ("LEFT" to "LEFT") to 9, ("LEFT" to "UP") to 10, ("UP" to "LEFT") to 11
     )
 
-    // ───────────────────────── lifecycle ─────────────────────────
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences("j6map", Context.MODE_PRIVATE)
         loadMapping()
         setContentView(buildUi())
-        refreshMapText(); refreshAssignLabels(); showMode()
+        refreshMapText(); refreshAssignLabels(); showMode(); refreshCaptureUi()
     }
 
-    // ───────────────────────── UI ─────────────────────────
     private fun dp(v: Int) =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
@@ -112,11 +103,12 @@ class MainActivity : Activity() {
         return v
     }
 
+    /** Large, visible surface that captures every pointer channel. */
     inner class CaptureView(ctx: Context) : View(ctx) {
         init { isFocusable = true; isFocusableInTouchMode = true }
-        override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
-            handleMotion(event, "CAPTURED"); return true
-        }
+        override fun onCapturedPointerEvent(e: MotionEvent): Boolean { bump(); handleMotion(e, "CAPTURED"); return true }
+        override fun onGenericMotionEvent(e: MotionEvent): Boolean { bump(); if (handleMotion(e, "MOTION")) return true; return super.onGenericMotionEvent(e) }
+        override fun onHoverEvent(e: MotionEvent): Boolean { bump(); handleMotion(e, "HOVER"); return super.onHoverEvent(e) }
     }
 
     private fun buildUi(): View {
@@ -129,9 +121,6 @@ class MainActivity : Activity() {
 
         root.addView(label("J6 Clock", 24f, true))
 
-        statusText = label("", 13f)
-        root.addView(statusText)
-
         modeBtn = Button(this)
         modeBtn.setOnClickListener {
             mode = if (mode == "DIAG") "CLOCK" else "DIAG"
@@ -139,32 +128,34 @@ class MainActivity : Activity() {
         }
         root.addView(modeBtn)
 
-        captureBtn = Button(this)
-        captureBtn.setOnClickListener { toggleCapture() }
-        root.addView(captureBtn)
-
-        captureView = CaptureView(this)
-        captureView.layoutParams = LinearLayout.LayoutParams(dp(1), dp(1))
-        root.addView(captureView)
-
-        // ── DIAGNOSTIC panel ──
+        // ── DIAGNOSTIC ──
         diagPanel = LinearLayout(this)
         diagPanel.orientation = LinearLayout.VERTICAL
+
+        diagPanel.addView(label("Pair the J6 first. Then press its buttons and watch the counter + log.", 13f))
+        diagPanel.addView(label("Arrows that move the mouse only show up with capture ON. Tap START CAPTURE, then press the arrows (use a finger on the screen for app buttons; BACK exits capture).", 13f))
         diagPanel.addView(space(6))
-        diagPanel.addView(label("1) Pair the J6 in Android Bluetooth settings. 2) Press its buttons and watch the log below — it shows EVERY event (key, mouse move, scroll, click).", 13f))
-        diagPanel.addView(label("If the arrows only move the mouse cursor, tap \"Pointer capture: OFF\" first, then press them.", 13f))
-        diagPanel.addView(space(6))
-        diagPanel.addView(label("To bind: tap a slot, then press that J6 button.", 13f, true))
+
+        captureBtn = Button(this)
+        captureBtn.setOnClickListener { toggleCapture() }
+        diagPanel.addView(captureBtn)
+
+        counterText = label("Events seen: 0", 16f, true)
+        diagPanel.addView(counterText)
+
+        captureBox = CaptureView(this)
+        captureBox.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(110))
+        diagPanel.addView(captureBox)
 
         lastEventText = label("Last event: —", 15f, true)
         lastEventText.setPadding(0, dp(6), 0, dp(6))
         diagPanel.addView(lastEventText)
 
+        diagPanel.addView(label("Bind: tap a slot, then press that J6 button.", 13f, true))
         for (s in slots) {
             val b = Button(this)
             b.setOnClickListener {
-                awaitingSlot = s
-                refreshAssignLabels()
+                awaitingSlot = s; refreshAssignLabels()
                 lastEventText.text = "Now press the J6 button for $s…"
             }
             assignButtons[s] = b
@@ -178,25 +169,20 @@ class MainActivity : Activity() {
             awaitingSlot = null; refreshAssignLabels(); refreshMapText()
         }
         diagPanel.addView(clearMap)
-
         val clearLog = Button(this)
-        clearLog.text = "Clear log"
-        clearLog.setOnClickListener { logLines.clear(); logText.text = "" }
+        clearLog.text = "Clear log + counter"
+        clearLog.setOnClickListener { logLines.clear(); logText.text = ""; rawCount = 0; refreshCaptureUi() }
         diagPanel.addView(clearLog)
 
         diagPanel.addView(space(6))
-        mapText = label("", 13f)
-        diagPanel.addView(mapText)
-
+        mapText = label("", 13f); diagPanel.addView(mapText)
         diagPanel.addView(space(6))
         diagPanel.addView(label("Raw event log (newest first):", 13f, true))
-        logText = label("", 11f)
-        logText.setTypeface(Typeface.MONOSPACE)
+        logText = label("", 11f); logText.setTypeface(Typeface.MONOSPACE)
         diagPanel.addView(logText)
-
         root.addView(diagPanel)
 
-        // ── CLOCK panel ──
+        // ── CLOCK ──
         clockPanel = LinearLayout(this)
         clockPanel.orientation = LinearLayout.VERTICAL
         clockPanel.gravity = Gravity.CENTER_HORIZONTAL
@@ -205,7 +191,9 @@ class MainActivity : Activity() {
         clockPanel.addView(timeText)
         progressText = label("", 16f); progressText.gravity = Gravity.CENTER
         clockPanel.addView(progressText)
-        clockPanel.addView(space(16))
+        clockPanel.addView(space(12))
+        val capHint = label("If your arrows need capture, turn it ON in DIAGNOSTIC; it stays on here too.", 12f)
+        clockPanel.addView(capHint)
         clockPanel.addView(label(
             "Hour = 2 arrows · Minute = 2 arrows (nearest 5) · CENTER = reset\n" +
             "↑↑=12 ↑→=1 →↑=2 →→=3 →↓=4 ↓→=5\n↓↓=6 ↓←=7 ←↓=8 ←←=9 ←↑=10 ↑←=11", 13f))
@@ -219,37 +207,34 @@ class MainActivity : Activity() {
         modeBtn.text = if (diag) "Mode: DIAGNOSTIC  (tap for CLOCK)" else "Mode: CLOCK  (tap for DIAGNOSTIC)"
         diagPanel.visibility = if (diag) View.VISIBLE else View.GONE
         clockPanel.visibility = if (diag) View.GONE else View.VISIBLE
-        refreshCaptureBtn()
         if (!diag) progressText.text =
             if (mappingComplete()) "Enter the hour (2 arrows)…" else "Bind all buttons in DIAGNOSTIC first."
     }
 
-    private fun refreshCaptureBtn() {
-        captureBtn.text = "Pointer capture: " + if (capturing) "ON  (tap to stop)" else "OFF  (tap to start)"
-        statusText.text = if (capturing)
-            "Capturing raw mouse input. Cursor is hidden; press J6 buttons. Touch the screen to use the UI."
-            else "Tip: if arrows move the mouse cursor, turn pointer capture ON."
+    private fun refreshCaptureUi() {
+        if (::captureBtn.isInitialized)
+            captureBtn.text = if (capturing) "STOP CAPTURE" else "START CAPTURE"
+        if (::counterText.isInitialized)
+            counterText.text = "Events seen: $rawCount   |   capture: ${if (capturing) "ON" else "OFF"}"
+        if (::captureBox.isInitialized)
+            captureBox.setBackgroundColor(if (capturing) Color.parseColor("#2E7D32") else Color.parseColor("#BDBDBD"))
     }
 
+    private fun bump() { rawCount++; if (::counterText.isInitialized) counterText.text =
+        "Events seen: $rawCount   |   capture: ${if (capturing) "ON" else "OFF"}" }
+
     private fun toggleCapture() {
-        if (Build.VERSION.SDK_INT < 26) {
-            statusText.text = "Pointer capture needs Android 8+. Watch the log without it."
-            return
-        }
+        if (Build.VERSION.SDK_INT < 26) { lastEventText.text = "Pointer capture needs Android 8+."; return }
         capturing = !capturing
-        if (capturing) {
-            captureView.requestFocus()
-            captureView.requestPointerCapture()
-        } else {
-            captureView.releasePointerCapture()
-        }
-        refreshCaptureBtn()
+        if (capturing) { captureBox.requestFocus(); captureBox.requestPointerCapture() }
+        else captureBox.releasePointerCapture()
+        refreshCaptureUi()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && capturing && Build.VERSION.SDK_INT >= 26) {
-            captureView.requestFocus(); captureView.requestPointerCapture()
+            captureBox.requestFocus(); captureBox.requestPointerCapture()
         }
     }
 
@@ -268,21 +253,22 @@ class MainActivity : Activity() {
         mapText.text = sb.toString()
     }
 
-    // ───────────────────────── event capture ─────────────────────────
+    // ── capture at Activity level too (covers events not routed to the box) ──
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
-        if (code == KeyEvent.KEYCODE_BACK) {   // keep BACK usable; also release capture
+        if (code == KeyEvent.KEYCODE_BACK) {
             if (capturing && event.action == KeyEvent.ACTION_UP) { toggleCapture(); return true }
             return super.dispatchKeyEvent(event)
         }
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-            route(code, "KEY ${KeyEvent.keyCodeToString(code)} (code=$code) src=${srcName(event.source)}")
+            bump(); route(code, "KEY ${KeyEvent.keyCodeToString(code)} (code=$code) src=${srcName(event.source)}")
         }
         val interesting = mode == "DIAG" || awaitingSlot != null || slotForToken(code) != null
         return if (interesting) true else super.dispatchKeyEvent(event)
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        bump()
         if (handleMotion(event, "MOTION")) return true
         return super.dispatchGenericMotionEvent(event)
     }
@@ -292,7 +278,6 @@ class MainActivity : Activity() {
                 event.source and InputDevice.SOURCE_CLASS_TRACKBALL != 0 || tag == "CAPTURED"
         if (!isPointer) return false
 
-        // mouse button press?
         if (event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
             val tok = when (event.actionButton) {
                 MotionEvent.BUTTON_PRIMARY -> -3001
@@ -302,24 +287,23 @@ class MainActivity : Activity() {
                 MotionEvent.BUTTON_FORWARD -> -3005
                 else -> -3009
             }
-            route(tok, "$tag BUTTON ${tokenName(tok)} src=${srcName(event.source)}")
+            route(tok, "$tag BUTTON ${tokenName(tok)}")
             return true
         }
 
-        // scroll wheel?
         val vs = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
         val hs = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
         if (abs(vs) > 0.01f || abs(hs) > 0.01f) {
             val dir = if (abs(vs) >= abs(hs)) { if (vs > 0) "UP" else "DOWN" } else { if (hs > 0) "RIGHT" else "LEFT" }
-            routeDir(scrollTok[dir]!!, "$tag SCROLL $dir (v=$vs h=$hs)")
+            routeDir(scrollTok[dir]!!, "$tag SCROLL $dir")
             return true
         }
 
-        // movement (relative axes, or captured x/y, or hover delta)
         var dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
         var dy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
         if (dx == 0f && dy == 0f && tag == "CAPTURED") { dx = event.x; dy = event.y }
-        if (dx == 0f && dy == 0f && event.actionMasked == MotionEvent.ACTION_HOVER_MOVE) {
+        if (dx == 0f && dy == 0f &&
+            (event.actionMasked == MotionEvent.ACTION_HOVER_MOVE || event.actionMasked == MotionEvent.ACTION_MOVE)) {
             dx = event.x - lastX; dy = event.y - lastY
         }
         lastX = event.x; lastY = event.y
@@ -329,7 +313,6 @@ class MainActivity : Activity() {
         return true
     }
 
-    /** Directional events fire continuously; debounce so one physical press = one token. */
     private fun routeDir(token: Int, desc: String) {
         val now = System.currentTimeMillis()
         if (token == lastDirTok && now - lastDirAt < 180) { lastDirAt = now; return }
@@ -341,7 +324,6 @@ class MainActivity : Activity() {
         logLines.add(0, desc)
         while (logLines.size > 40) logLines.removeAt(logLines.size - 1)
         if (mode == "DIAG") { lastEventText.text = "Last: $desc"; logText.text = logLines.joinToString("\n") }
-
         val slot = awaitingSlot
         if (slot != null) {
             mapping[slot] = token
@@ -354,7 +336,6 @@ class MainActivity : Activity() {
         if (mode == "CLOCK") slotForToken(token)?.let { onClockInput(it) }
     }
 
-    // ───────────────────────── clock logic ─────────────────────────
     private fun onClockInput(slot: String) {
         if (!mappingComplete()) { progressText.text = "Bind all buttons in DIAGNOSTIC first."; return }
         if (slot == "CENTER") { resetClock(); return }
@@ -362,8 +343,7 @@ class MainActivity : Activity() {
         if (hourVal == null) {
             presses.add(slot)
             if (presses.size == 2) {
-                val h = hourTable[presses[0] to presses[1]]
-                presses.clear()
+                val h = hourTable[presses[0] to presses[1]]; presses.clear()
                 if (h == null) progressText.text = "Not a valid hour pair — re-enter the hour."
                 else { hourVal = h; timeText.text = String.format("%02d:--", h); progressText.text = "Hour = $h. Now the minute (2 arrows)…" }
             } else progressText.text = "Hour: 1st = ${presses[0]} … press the 2nd."
@@ -372,8 +352,7 @@ class MainActivity : Activity() {
         if (minuteVal == null) {
             presses.add(slot)
             if (presses.size == 2) {
-                val v = hourTable[presses[0] to presses[1]]
-                presses.clear()
+                val v = hourTable[presses[0] to presses[1]]; presses.clear()
                 if (v == null) progressText.text = "Not a valid minute pair — re-enter the minute."
                 else { val m = (v % 12) * 5; minuteVal = m; timeText.text = String.format("%02d:%02d", hourVal, m); progressText.text = "Done. CENTER to reset." }
             } else progressText.text = "Minute: 1st = ${presses[0]} … press the 2nd."
@@ -389,7 +368,6 @@ class MainActivity : Activity() {
             progressText.text = if (mappingComplete()) "Enter the hour (2 arrows)…" else "Bind all buttons in DIAGNOSTIC first."
     }
 
-    // ───────────────────────── helpers ─────────────────────────
     private fun mappingComplete() = slots.all { mapping[it] != null }
     private fun slotForToken(token: Int): String? { for (s in slots) if (mapping[s] == token) return s; return null }
 
