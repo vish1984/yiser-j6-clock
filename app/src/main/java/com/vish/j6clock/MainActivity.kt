@@ -267,6 +267,42 @@ class MainActivity : Activity() {
         return if (interesting) true else super.dispatchKeyEvent(event)
     }
 
+    // ── TOUCH capture (the layer the old build was missing) ──
+    // The J6's short-press "arrows" are digitizer TOUCHSCREEN swipes. They do NOT
+    // arrive as key or generic-motion events — they come through touch dispatch,
+    // and previously fell through to the ScrollView (which just scrolled). Log
+    // them here with direction + source so we can finally see them.
+    private var tDownX = 0f
+    private var tDownY = 0f
+    private var tDownSrc = 0
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                tDownX = event.rawX; tDownY = event.rawY; tDownSrc = event.source
+            }
+            MotionEvent.ACTION_UP -> {
+                bump()
+                val dx = event.rawX - tDownX; val dy = event.rawY - tDownY
+                val src = srcName(tDownSrc)
+                if (abs(dx) < 24f && abs(dy) < 24f) {
+                    logOnly("TOUCH TAP   src=$src at (${event.rawX.toInt()},${event.rawY.toInt()})")
+                } else {
+                    val dir = if (abs(dx) >= abs(dy)) { if (dx > 0) "RIGHT" else "LEFT" }
+                              else { if (dy > 0) "DOWN" else "UP" }
+                    logOnly("TOUCH SWIPE $dir  src=$src (dx=${dx.toInt()} dy=${dy.toInt()})")
+                }
+            }
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    private fun logOnly(desc: String) {
+        logLines.add(0, desc)
+        while (logLines.size > 40) logLines.removeAt(logLines.size - 1)
+        if (mode == "DIAG") { lastEventText.text = "Last: $desc"; logText.text = logLines.joinToString("\n") }
+    }
+
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         bump()
         if (handleMotion(event, "MOTION")) return true
